@@ -1,0 +1,398 @@
+/* pdp11_imp.c: DEC IMP11-A host/IMP interface simulator
+
+   Copyright (c) 2026, Brad Fidler
+
+   Permission is hereby granted, free of charge, to any person obtaining a
+   copy of this software and associated documentation files (the "Software"),
+   to deal in the Software without restriction, including without limitation
+   the rights to use, copy, modify, merge, publish, distribute, sublicense,
+   and/or sell copies of the Software, and to permit persons to whom the
+   Software is furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+   BRAD FIDLER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+   IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+   imp          DEC IMP11-A Host/IMP interface
+
+   The IMP11-A is a fixed-address, dual-vector Unibus DMA interface that
+   connects a PDP-11 host to a BBN 1822 IMP. It has two independent halves,
+   output and input, each with its own word-count/address/status/maintenance
+   register quartet, its own DMA channel, and its own interrupt vector. The
+   register layout, bit assignments, and fixed CSR/vector addresses below are
+   reconstructed from the DEC IMP11-A technical manual and from the SRI/NOSC
+   Network UNIX V6 "imp11a" kernel driver's register-level behavior; they are
+   historical hardware facts, not the driver's source text.
+
+   The wire side reuses the H316 device family's UDP host-interface framing
+   (h316_udp.c: udp_create/udp_send/udp_receive, and the PFLG_READY/PFLG_FINAL
+   flag-word convention already shared by h316_hi.c and the KA10 NCP-mode IMP
+   device), so this device can attach directly to an H316 IMP's "hi" port
+   exactly as a KA10 host does.
+
+   Open questions, to be resolved against a live guest boot:
+     - Whether the guest ever chains multiple output buffers into one
+       message (b_blkno-style continuation in the historical driver). This
+       first cut treats every OGO as one complete message.
+     - The exact contract for a short/partial input completion (how much of
+       IWC the guest expects back). This first cut reports the number of
+       words actually received.
+*/
+
+#include "pdp11_defs.h"
+
+/* Fixed register block, base 0172410, 12 words (idummy gap included) */
+
+#define IMP_CSRBASE     0172410
+#define IMP_IOLN         030
+
+#define IMP_OWC_OFF      000                            /* output word count */
+#define IMP_SPO_OFF      002                            /* output start addr */
+#define IMP_OSTAT_OFF    004                            /* output status */
+#define IMP_OMAINT_OFF   006                            /* output maintenance */
+#define IMP_IWC_OFF      020                            /* input word count */
+#define IMP_SPI_OFF      022                            /* input start addr */
+#define IMP_ISTAT_OFF    024                             /* input status */
+#define IMP_IMAINT_OFF   026                            /* input maintenance */
+
+/* Status register bits, shared layout for ostat and istat unless noted */
+
+#define IMP_GO          0000001                         /* start transfer (rw) */
+#define IMP_RST         0000002                         /* reset this half (rw, self-clearing) */
+#define IMP_HMASRDY     0000004                         /* (istat) pulse host-master-ready (w) */
+#define IMP_OENDMSG     0000004                         /* (ostat) this buffer ends the message (rw) */
+#define IMP_XMEM        0000060                         /* extended (18b) address bits 17:16 (rw) */
+#define IMP_WRTENBL     0000010                         /* (istat) enable receive (rw) */
+#define IMP_IENAB       0000100                         /* interrupt enable (rw) */
+#define IMP_DONE        0000200                         /* (ostat) transfer complete (ro) */
+#define IMP_MASRDY      0002000                         /* (istat) peer/IMP master ready (ro) */
+#define IMP_ENDMSG      0004000                         /* (istat) full message received (ro) */
+#define IMP_TIMOUT      0040000                         /* transfer timeout (ro) */
+#define IMP_ERR         0100000                         /* error summary (ro) */
+
+#define IMP_OSTAT_RW    (IMP_GO | IMP_RST | IMP_OENDMSG | IMP_XMEM | IMP_IENAB)
+#define IMP_ISTAT_RW    (IMP_GO | IMP_RST | IMP_HMASRDY | IMP_XMEM | IMP_WRTENBL | IMP_IENAB)
+
+/* Wire framing shared with h316_hi.c / the KA10 NCP-mode IMP device */
+
+#define PFLG_FINAL      0000001
+#define PFLG_READY      0000002
+#define IMP_MAXDATA     16384
+
+extern int32 int_vec[IPL_HLVL][32];
+extern int32 tmxr_poll;                                 /* calibrated delay */
+extern t_stat udp_create (DEVICE *dptr, const char *premote, int32 *plink);
+extern t_stat udp_release (DEVICE *dptr, int32 link);
+extern t_stat udp_send (DEVICE *dptr, int32 link, uint16 *pdata, uint16 count);
+extern int32 udp_receive (DEVICE *dptr, int32 link, uint16 *pdata, uint16 maxbuf);
+
+int32 imp_owc = 0, imp_spo = 0, imp_ostat = 0, imp_omaint = 0;
+int32 imp_iwc = 0, imp_spi = 0, imp_istat = 0, imp_imaint = 0;
+int32 imp_link = -1;                                    /* UDP link handle, -1 = unattached */
+t_bool imp_input_pending = FALSE;                       /* istat GO|WRTENBL asserted, awaiting a datagram */
+
+static uint16 imp_iobuf[IMP_MAXDATA];
+
+t_stat imp_rd (int32 *data, int32 PA, int32 access);
+t_stat imp_wr (int32 data, int32 PA, int32 access);
+t_stat imp_svc_out (UNIT *uptr);
+t_stat imp_svc_poll (UNIT *uptr);
+t_stat imp_reset (DEVICE *dptr);
+t_stat imp_attach (UNIT *uptr, CONST char *cptr);
+t_stat imp_detach (UNIT *uptr);
+static void imp_start_output (void);
+static void imp_check_input (void);
+
+#define UNIT_V_OUT      0                               /* unit 0: output DMA/completion */
+#define UNIT_V_POLL     1                               /* unit 1: input poller */
+
+UNIT imp_unit[2] = {
+    { UDATA (&imp_svc_out,  UNIT_ATTABLE, 0) },
+    { UDATA (&imp_svc_poll, UNIT_DIS,     0) },
+    };
+
+REG imp_reg[] = {
+    { ORDATAD (OWC,    imp_owc,    16, "output word count") },
+    { ORDATAD (SPO,    imp_spo,    16, "output start address") },
+    { ORDATAD (OSTAT,  imp_ostat,  16, "output status") },
+    { ORDATAD (OMAINT, imp_omaint, 16, "output maintenance") },
+    { ORDATAD (IWC,    imp_iwc,    16, "input word count") },
+    { ORDATAD (SPI,    imp_spi,    16, "input start address") },
+    { ORDATAD (ISTAT,  imp_istat,  16, "input status") },
+    { ORDATAD (IMAINT, imp_imaint, 16, "input maintenance") },
+    { NULL }
+    };
+
+/* The real IMP11-A's two vectors, 0124 and 0274, are not the standard
+   DEC "vec, vec+4" pair that the generic multi-vector DIB assignment
+   loop assumes, so vec is left 0 here (suppressing that loop) and
+   imp_reset() pokes int_vec[][] for the two fixed vectors directly. */
+
+DIB imp_dib = {
+    IMP_CSRBASE, IMP_IOLN, &imp_rd, &imp_wr,
+    2, IVCL (IMPRX), 0, { NULL, NULL }, IMP_IOLN
+    };
+
+DEVICE imp_dev = {
+    "IMP", imp_unit, imp_reg, NULL,
+    2, 8, 16, 1, 8, 16,
+    NULL, NULL, &imp_reset,
+    NULL, &imp_attach, &imp_detach,
+    &imp_dib, DEV_DIS | DEV_DISABLE | DEV_UBUS,
+    0, NULL, NULL, NULL, NULL, NULL, NULL
+    };
+
+/* Register read */
+
+t_stat imp_rd (int32 *data, int32 PA, int32 access)
+{
+switch (PA & (IMP_IOLN - 1)) {
+
+    case IMP_OWC_OFF:
+        *data = imp_owc;
+        break;
+
+    case IMP_SPO_OFF:
+        *data = imp_spo;
+        break;
+
+    case IMP_OSTAT_OFF:
+        *data = imp_ostat;
+        break;
+
+    case IMP_OMAINT_OFF:
+        *data = imp_omaint;
+        break;
+
+    case IMP_IWC_OFF:
+        *data = imp_iwc;
+        break;
+
+    case IMP_SPI_OFF:
+        *data = imp_spi;
+        break;
+
+    case IMP_ISTAT_OFF:
+        *data = imp_istat | (imp_link >= 0 ? IMP_MASRDY : 0);
+        break;
+
+    case IMP_IMAINT_OFF:
+        *data = imp_imaint;
+        break;
+
+    default:
+        *data = 0;                                      /* idummy gap: not decoded */
+        break;
+    }
+return SCPE_OK;
+}
+
+/* Register write */
+
+t_stat imp_wr (int32 data, int32 PA, int32 access)
+{
+switch (PA & (IMP_IOLN - 1)) {
+
+    case IMP_OWC_OFF:
+        imp_owc = data & 0177777;
+        break;
+
+    case IMP_SPO_OFF:
+        imp_spo = data & 0177777;
+        break;
+
+    case IMP_OSTAT_OFF:
+        if (data & IMP_RST) {
+            imp_ostat = 0;
+            imp_owc = imp_spo = imp_omaint = 0;
+            sim_cancel (&imp_unit[UNIT_V_OUT]);
+            break;
+            }
+        imp_ostat = (imp_ostat & ~IMP_OSTAT_RW) | (data & IMP_OSTAT_RW);
+        if (data & IMP_GO)
+            imp_start_output ();
+        break;
+
+    case IMP_OMAINT_OFF:
+        imp_omaint = data & 0177777;
+        break;
+
+    case IMP_IWC_OFF:
+        imp_iwc = data & 0177777;
+        break;
+
+    case IMP_SPI_OFF:
+        imp_spi = data & 0177777;
+        break;
+
+    case IMP_ISTAT_OFF:
+        if (data & IMP_RST) {
+            imp_istat = 0;
+            imp_iwc = imp_spi = imp_imaint = 0;
+            imp_input_pending = FALSE;
+            break;
+            }
+        imp_istat = (imp_istat & ~IMP_ISTAT_RW) | (data & IMP_ISTAT_RW);
+        if (data & IMP_HMASRDY) {                       /* pulse: tell the peer we're up */
+            uint16 flag = PFLG_FINAL | PFLG_READY;
+            if (imp_link >= 0)
+                udp_send (&imp_dev, imp_link, &flag, 1);
+            }
+        if ((data & (IMP_GO | IMP_WRTENBL)) == (IMP_GO | IMP_WRTENBL)) {
+            imp_input_pending = TRUE;
+            if (!sim_is_active (&imp_unit[UNIT_V_POLL]))
+                sim_activate (&imp_unit[UNIT_V_POLL], tmxr_poll);
+            imp_check_input ();                         /* a datagram may already be queued */
+            }
+        break;
+
+    case IMP_IMAINT_OFF:
+        imp_imaint = data & 0177777;
+        break;
+
+    default:
+        break;                                          /* idummy gap: not decoded */
+    }
+return SCPE_OK;
+}
+
+/* Begin an output DMA: read the guest's buffer and hand it to the wire */
+
+static void imp_start_output (void)
+{
+uint32 addr;
+int32 nwords;
+int32 nbytes;
+uint16 flag;
+
+addr = ((uint32) (imp_ostat & IMP_XMEM) << 12) | (uint32) imp_spo;
+nwords = (0200000 - (imp_owc & 0177777)) & 0177777;      /* two's-complement word count */
+nbytes = nwords << 1;
+if (nbytes > (int32) sizeof (imp_iobuf))
+    nbytes = (int32) sizeof (imp_iobuf);
+
+if (nbytes > 0)
+    Map_ReadW (addr, nbytes, imp_iobuf);
+
+flag = (imp_ostat & IMP_OENDMSG) ? PFLG_FINAL : 0;
+if (imp_link >= 0)
+    flag |= PFLG_READY;
+
+if (imp_link >= 0) {
+    uint16 frame[1 + (IMP_MAXDATA / 2)];
+    int32 i;
+    frame[0] = flag;
+    for (i = 0; i < (nbytes + 1) / 2; i++)
+        frame[i + 1] = imp_iobuf[i];
+    udp_send (&imp_dev, imp_link, frame, (uint16) (1 + (nbytes + 1) / 2));
+    }
+
+sim_activate (&imp_unit[UNIT_V_OUT], 100);              /* completion latency */
+}
+
+/* Output completion: raise OSTAT DONE and the output interrupt */
+
+t_stat imp_svc_out (UNIT *uptr)
+{
+imp_ostat = (imp_ostat & ~IMP_GO) | IMP_DONE;
+if (imp_ostat & IMP_IENAB)
+    SET_INT (IMPTX);
+return SCPE_OK;
+}
+
+/* Poll for an inbound datagram; deliver it if a read is pending */
+
+static void imp_check_input (void)
+{
+uint16 frame[1 + (IMP_MAXDATA / 2)];
+int32 count;
+uint32 addr;
+int32 maxwords;
+int32 nbytes;
+int32 i;
+
+if (!imp_input_pending || imp_link < 0)
+    return;
+
+count = udp_receive (&imp_dev, imp_link, frame, (uint16) (1 + (IMP_MAXDATA / 2)));
+if (count <= 0)
+    return;
+
+if (frame[0] & PFLG_READY)
+    imp_istat |= IMP_MASRDY;
+else
+    imp_istat &= ~IMP_MASRDY;
+
+if (count == 1)                                         /* flag-only keepalive, no data */
+    return;
+
+maxwords = (0200000 - (imp_iwc & 0177777)) & 0177777;
+nbytes = (count - 1) * 2;
+if (nbytes > maxwords * 2)
+    nbytes = maxwords * 2;
+
+for (i = 0; i < (nbytes + 1) / 2; i++)
+    imp_iobuf[i] = frame[i + 1];
+
+addr = ((uint32) (imp_istat & IMP_XMEM) << 12) | (uint32) imp_spi;
+if (nbytes > 0)
+    Map_WriteW (addr, nbytes, imp_iobuf);
+
+imp_iwc = (0200000 - (nbytes >> 1)) & 0177777;          /* words actually delivered */
+imp_istat = (imp_istat & ~(IMP_GO | IMP_WRTENBL)) | IMP_ENDMSG;
+imp_input_pending = FALSE;
+
+if (imp_istat & IMP_IENAB)
+    SET_INT (IMPRX);
+}
+
+t_stat imp_svc_poll (UNIT *uptr)
+{
+imp_check_input ();
+if (imp_input_pending)
+    sim_activate (uptr, tmxr_poll);
+return SCPE_OK;
+}
+
+t_stat imp_reset (DEVICE *dptr)
+{
+imp_owc = imp_spo = imp_ostat = imp_omaint = 0;
+imp_iwc = imp_spi = imp_istat = imp_imaint = 0;
+imp_input_pending = FALSE;
+sim_cancel (&imp_unit[UNIT_V_OUT]);
+sim_cancel (&imp_unit[UNIT_V_POLL]);
+CLR_INT (IMPTX);
+CLR_INT (IMPRX);
+int_vec[IPL_IMPRX][INT_V_IMPRX] = 0274;                 /* fixed, non-arithmetic vectors */
+int_vec[IPL_IMPTX][INT_V_IMPTX] = 0124;
+return SCPE_OK;
+}
+
+t_stat imp_attach (UNIT *uptr, CONST char *cptr)
+{
+t_stat r;
+
+r = udp_create (&imp_dev, cptr, &imp_link);
+if (r != SCPE_OK)
+    return r;
+uptr->flags |= UNIT_ATT;
+uptr->filename = (char *) malloc (strlen (cptr) + 1);
+if (uptr->filename != NULL)
+    strcpy (uptr->filename, cptr);
+return SCPE_OK;
+}
+
+t_stat imp_detach (UNIT *uptr)
+{
+if (imp_link >= 0)
+    udp_release (&imp_dev, imp_link);
+imp_link = -1;
+imp_input_pending = FALSE;
+return detach_unit (uptr);
+}
