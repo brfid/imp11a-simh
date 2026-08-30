@@ -36,13 +36,32 @@
    device), so this device can attach directly to an H316 IMP's "hi" port
    exactly as a KA10 host does.
 
-   Open questions, to be resolved against a live guest boot:
-     - Whether the guest ever chains multiple output buffers into one
-       message (b_blkno-style continuation in the historical driver). This
-       first cut treats every OGO as one complete message.
-     - The exact contract for a short/partial input completion (how much of
-       IWC the guest expects back). This first cut reports the number of
-       words actually received.
+   ISTAT's MASRDY bit must reflect a received peer READY (set/cleared only
+   by imp_check_input() below), not mere attachment: the real "imp11a"
+   kernel driver's imp_init() does `while (istat & imasrdy) sleep(...)`,
+   waiting for MASRDY to clear before it will ever enable interrupts or
+   send anything. An earlier revision of this file OR'd MASRDY into every
+   ISTAT read whenever a link was attached, which made that real driver
+   spin forever the moment the device was attached, peer or no peer; see
+   docs/research/imp11a-device.md for how starting the real daemon against
+   a live device surfaced this.
+
+   Open questions, live-boot-observed so far (see imp11a-device.md):
+     - No output buffer chaining (b_blkno-style continuation) has been
+       observed; every guest-originated send so far, including the
+       NOSC daemon's ongoing background NOP/keepalive traffic, is one
+       OENDMSG-terminated buffer. Only small (2-word) messages have been
+       exercised, so a large TELNET/FTP-sized transfer may still chain.
+     - The short/partial-input completion contract (how much of IWC the
+       guest expects back) remains untested: no live run has yet delivered
+       a real multi-word message to the input side.
+     - TIMOUT/error-summary handling remains untested.
+     - The real driver logs a single "Phantom Out Int" (its own message
+       for an output interrupt arriving while its software thinks nothing
+       is active) immediately after its three startup NOPs complete, in
+       every live run so far, self-looped or against a genuine external
+       peer. Root cause not yet identified; harmless so far (boot and the
+       daemon continue normally).
 */
 
 #include "pdp11_defs.h"
@@ -91,6 +110,21 @@ extern t_stat udp_create (DEVICE *dptr, const char *premote, int32 *plink);
 extern t_stat udp_release (DEVICE *dptr, int32 link);
 extern t_stat udp_send (DEVICE *dptr, int32 link, uint16 *pdata, uint16 count);
 extern int32 udp_receive (DEVICE *dptr, int32 link, uint16 *pdata, uint16 maxbuf);
+
+/* Debug flags: REG traces guest register reads/writes, INT traces interrupt
+   requests, PKT traces wire-level UDP send/receive. Same DBG_ idiom as the
+   sibling pdp11_dup.c. */
+
+#define DBG_REG 0x0001
+#define DBG_INT 0x0002
+#define DBG_PKT 0x0004
+
+static DEBTAB imp_debug[] = {
+    { "REG", DBG_REG, "register reads/writes" },
+    { "INT", DBG_INT, "interrupt requests" },
+    { "PKT", DBG_PKT, "UDP packet send/receive" },
+    { NULL, 0 }
+    };
 
 int32 imp_owc = 0, imp_spo = 0, imp_ostat = 0, imp_omaint = 0;
 int32 imp_iwc = 0, imp_spi = 0, imp_istat = 0, imp_imaint = 0;
@@ -144,11 +178,26 @@ DEVICE imp_dev = {
     2, 8, 16, 1, 8, 16,
     NULL, NULL, &imp_reset,
     NULL, &imp_attach, &imp_detach,
-    &imp_dib, DEV_DIS | DEV_DISABLE | DEV_UBUS,
-    0, NULL, NULL, NULL, NULL, NULL, NULL
+    &imp_dib, DEV_DIS | DEV_DISABLE | DEV_UBUS | DEV_DEBUG,
+    0, imp_debug, NULL, NULL, NULL, NULL, NULL
     };
 
 /* Register read */
+
+static const char *imp_regname (int32 pa)
+{
+switch (pa & (IMP_IOLN - 1)) {
+    case IMP_OWC_OFF:    return "OWC";
+    case IMP_SPO_OFF:    return "SPO";
+    case IMP_OSTAT_OFF:  return "OSTAT";
+    case IMP_OMAINT_OFF: return "OMAINT";
+    case IMP_IWC_OFF:    return "IWC";
+    case IMP_SPI_OFF:    return "SPI";
+    case IMP_ISTAT_OFF:  return "ISTAT";
+    case IMP_IMAINT_OFF: return "IMAINT";
+    default:             return "(unused)";
+    }
+}
 
 t_stat imp_rd (int32 *data, int32 PA, int32 access)
 {
@@ -179,7 +228,7 @@ switch (PA & (IMP_IOLN - 1)) {
         break;
 
     case IMP_ISTAT_OFF:
-        *data = imp_istat | (imp_link >= 0 ? IMP_MASRDY : 0);
+        *data = imp_istat;                              /* MASRDY reflects a received READY, not attachment */
         break;
 
     case IMP_IMAINT_OFF:
@@ -190,6 +239,7 @@ switch (PA & (IMP_IOLN - 1)) {
         *data = 0;                                      /* idummy gap: not decoded */
         break;
     }
+sim_debug (DBG_REG, &imp_dev, "read %s -> %06o\n", imp_regname (PA), *data & 0177777);
 return SCPE_OK;
 }
 
@@ -197,6 +247,7 @@ return SCPE_OK;
 
 t_stat imp_wr (int32 data, int32 PA, int32 access)
 {
+sim_debug (DBG_REG, &imp_dev, "write %s <- %06o\n", imp_regname (PA), data & 0177777);
 switch (PA & (IMP_IOLN - 1)) {
 
     case IMP_OWC_OFF:
@@ -209,6 +260,7 @@ switch (PA & (IMP_IOLN - 1)) {
 
     case IMP_OSTAT_OFF:
         if (data & IMP_RST) {
+            sim_debug (DBG_REG, &imp_dev, "output half reset\n");
             imp_ostat = 0;
             imp_owc = imp_spo = imp_omaint = 0;
             sim_cancel (&imp_unit[UNIT_V_OUT]);
@@ -233,6 +285,7 @@ switch (PA & (IMP_IOLN - 1)) {
 
     case IMP_ISTAT_OFF:
         if (data & IMP_RST) {
+            sim_debug (DBG_REG, &imp_dev, "input half reset\n");
             imp_istat = 0;
             imp_iwc = imp_spi = imp_imaint = 0;
             imp_input_pending = FALSE;
@@ -241,10 +294,13 @@ switch (PA & (IMP_IOLN - 1)) {
         imp_istat = (imp_istat & ~IMP_ISTAT_RW) | (data & IMP_ISTAT_RW);
         if (data & IMP_HMASRDY) {                       /* pulse: tell the peer we're up */
             uint16 flag = PFLG_FINAL | PFLG_READY;
+            sim_debug (DBG_PKT, &imp_dev, "HMASRDY pulse%s\n", imp_link >= 0 ? ", sending READY keepalive" : " (unattached, dropped)");
             if (imp_link >= 0)
                 udp_send (&imp_dev, imp_link, &flag, 1);
             }
         if ((data & (IMP_GO | IMP_WRTENBL)) == (IMP_GO | IMP_WRTENBL)) {
+            sim_debug (DBG_REG, &imp_dev, "input GO|WRTENBL: SPI=%06o IWC=%06o (%d words requested)\n",
+                       imp_spi, imp_iwc & 0177777, (0200000 - (imp_iwc & 0177777)) & 0177777);
             imp_input_pending = TRUE;
             if (!sim_is_active (&imp_unit[UNIT_V_POLL]))
                 sim_activate (&imp_unit[UNIT_V_POLL], tmxr_poll);
@@ -284,6 +340,9 @@ flag = (imp_ostat & IMP_OENDMSG) ? PFLG_FINAL : 0;
 if (imp_link >= 0)
     flag |= PFLG_READY;
 
+sim_debug (DBG_PKT, &imp_dev, "output: addr=%o nwords=%d flags=%o%s%s\n", addr, nwords, flag,
+           (flag & PFLG_FINAL) ? " FINAL" : "", imp_link < 0 ? " (unattached, dropped)" : "");
+
 if (imp_link >= 0) {
     uint16 frame[1 + (IMP_MAXDATA / 2)];
     int32 i;
@@ -301,8 +360,10 @@ sim_activate (&imp_unit[UNIT_V_OUT], 100);              /* completion latency */
 t_stat imp_svc_out (UNIT *uptr)
 {
 imp_ostat = (imp_ostat & ~IMP_GO) | IMP_DONE;
-if (imp_ostat & IMP_IENAB)
+if (imp_ostat & IMP_IENAB) {
+    sim_debug (DBG_INT, &imp_dev, "output interrupt (vec %04o)\n", int_vec[IPL_IMPTX][INT_V_IMPTX]);
     SET_INT (IMPTX);
+    }
 return SCPE_OK;
 }
 
@@ -324,6 +385,9 @@ count = udp_receive (&imp_dev, imp_link, frame, (uint16) (1 + (IMP_MAXDATA / 2))
 if (count <= 0)
     return;
 
+sim_debug (DBG_PKT, &imp_dev, "input: received %d word(s), flags=%o%s\n", count - 1, frame[0],
+           (frame[0] & PFLG_READY) ? " READY" : "");
+
 if (frame[0] & PFLG_READY)
     imp_istat |= IMP_MASRDY;
 else
@@ -334,8 +398,11 @@ if (count == 1)                                         /* flag-only keepalive, 
 
 maxwords = (0200000 - (imp_iwc & 0177777)) & 0177777;
 nbytes = (count - 1) * 2;
-if (nbytes > maxwords * 2)
+if (nbytes > maxwords * 2) {
+    sim_debug (DBG_REG, &imp_dev, "input: short completion, %d word(s) requested, %d delivered\n",
+               maxwords, maxwords);
     nbytes = maxwords * 2;
+    }
 
 for (i = 0; i < (nbytes + 1) / 2; i++)
     imp_iobuf[i] = frame[i + 1];
@@ -348,8 +415,10 @@ imp_iwc = (0200000 - (nbytes >> 1)) & 0177777;          /* words actually delive
 imp_istat = (imp_istat & ~(IMP_GO | IMP_WRTENBL)) | IMP_ENDMSG;
 imp_input_pending = FALSE;
 
-if (imp_istat & IMP_IENAB)
+if (imp_istat & IMP_IENAB) {
+    sim_debug (DBG_INT, &imp_dev, "input interrupt (vec %04o)\n", int_vec[IPL_IMPRX][INT_V_IMPRX]);
     SET_INT (IMPRX);
+    }
 }
 
 t_stat imp_svc_poll (UNIT *uptr)
