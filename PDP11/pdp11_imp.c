@@ -425,7 +425,12 @@ for (i = 0; i < (nbytes + 1) / 2; i++)
 
 addr = ((uint32) (imp_istat & IMP_XMEM) << 12) | (uint32) imp_spi;
 if (nbytes > 0)
+    {
     Map_WriteW (addr, nbytes, imp_iobuf);
+    sim_debug (DBG_PKT, &imp_dev,
+        "input DMA: wire first=%06o guest=%06o bytes=%d\n",
+        frame[1], imp_iobuf[0], nbytes);
+    }
 
 imp_iwc = (0200000 - (nbytes >> 1)) & 0177777;          /* words actually delivered */
 imp_istat = (imp_istat & ~(IMP_GO | IMP_WRTENBL)) | IMP_ENDMSG;
