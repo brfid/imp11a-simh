@@ -52,9 +52,11 @@
        NOSC daemon's ongoing background NOP/keepalive traffic, is one
        OENDMSG-terminated buffer. Only small (2-word) messages have been
        exercised, so a large TELNET/FTP-sized transfer may still chain.
-     - The short/partial-input completion contract (how much of IWC the
-       guest expects back) remains untested: no live run has yet delivered
-       a real multi-word message to the input side.
+     - Input continuation now retains surplus UDP words across guest DMA
+       buffers, updates IWC as the residual word count, and interrupts only
+       when the current buffer fills or the message ends.  A live Network
+       UNIX TELNET run exposed the earlier truncation of every host-host
+       control after its four-word leader.
      - TIMOUT/error-summary handling remains untested.
      - The real driver logs a single "Phantom Out Int" (its own message
        for an output interrupt arriving while its software thinks nothing
@@ -104,7 +106,6 @@
 #define PFLG_READY      0000002
 #define IMP_MAXDATA     16384
 
-extern int32 int_vec[IPL_HLVL][32];
 extern int32 tmxr_poll;                                 /* calibrated delay */
 extern t_stat udp_create (DEVICE *dptr, const char *premote, int32 *plink);
 extern t_stat udp_release (DEVICE *dptr, int32 link);
@@ -132,6 +133,12 @@ int32 imp_link = -1;                                    /* UDP link handle, -1 =
 t_bool imp_input_pending = FALSE;                       /* istat GO|WRTENBL asserted, awaiting a datagram */
 
 static uint16 imp_iobuf[IMP_MAXDATA];
+static uint16 imp_input_frame[1 + (IMP_MAXDATA / 2)];
+static int32 imp_input_frame_words = 0;                 /* retained data words, excluding flags */
+static int32 imp_input_frame_next = 0;                  /* next retained data word */
+static t_bool imp_input_frame_final = FALSE;
+static t_bool imp_input_message_active = FALSE;         /* distinguishes an empty EOM from a READY keepalive */
+static uint32 imp_input_addr = 0;                       /* current 18-bit DMA address */
 
 t_stat imp_rd (int32 *data, int32 PA, int32 access);
 t_stat imp_wr (int32 data, int32 PA, int32 access);
@@ -142,6 +149,10 @@ t_stat imp_attach (UNIT *uptr, CONST char *cptr);
 t_stat imp_detach (UNIT *uptr);
 static void imp_start_output (void);
 static void imp_check_input (void);
+static void imp_clear_input (void);
+static void imp_complete_input (t_bool endmsg);
+static int32 imp_iack_rx (void);
+static int32 imp_iack_tx (void);
 
 /* The serial IMP side presents the high byte of each 16-bit word first,
    whereas PDP-11 memory stores the low byte first.  The conversion is its
@@ -174,12 +185,12 @@ REG imp_reg[] = {
 
 /* The real IMP11-A's two vectors, 0124 and 0274, are not the standard
    DEC "vec, vec+4" pair that the generic multi-vector DIB assignment
-   loop assumes, so vec is left 0 here (suppressing that loop) and
-   imp_reset() pokes int_vec[][] for the two fixed vectors directly. */
+   loop assumes.  Fixed interrupt-ack callbacks survive every generic
+   Unibus-table rebuild without pretending the vectors are arithmetic. */
 
 DIB imp_dib = {
     IMP_CSRBASE, IMP_IOLN, &imp_rd, &imp_wr,
-    2, IVCL (IMPRX), 0, { NULL, NULL }, IMP_IOLN
+    2, IVCL (IMPRX), 0, { &imp_iack_rx, &imp_iack_tx }, IMP_IOLN
     };
 
 DEVICE imp_dev = {
@@ -297,7 +308,7 @@ switch (PA & (IMP_IOLN - 1)) {
             sim_debug (DBG_REG, &imp_dev, "input half reset\n");
             imp_istat = 0;
             imp_iwc = imp_spi = imp_imaint = 0;
-            imp_input_pending = FALSE;
+            imp_clear_input ();
             break;
             }
         imp_istat = (imp_istat & ~IMP_ISTAT_RW) | (data & IMP_ISTAT_RW);
@@ -310,7 +321,12 @@ switch (PA & (IMP_IOLN - 1)) {
         if ((data & (IMP_GO | IMP_WRTENBL)) == (IMP_GO | IMP_WRTENBL)) {
             sim_debug (DBG_REG, &imp_dev, "input GO|WRTENBL: SPI=%06o IWC=%06o (%d words requested)\n",
                        imp_spi, imp_iwc & 0177777, (0200000 - (imp_iwc & 0177777)) & 0177777);
-            imp_input_pending = TRUE;
+            if (!imp_input_pending) {
+                imp_istat &= ~IMP_ENDMSG;
+                imp_input_addr = ((uint32) (imp_istat & IMP_XMEM) << 12) | (uint32) imp_spi;
+                imp_input_pending = TRUE;
+                CLR_INT (IMPRX);
+                }
             if (!sim_is_active (&imp_unit[UNIT_V_POLL]))
                 sim_activate (&imp_unit[UNIT_V_POLL], tmxr_poll);
             imp_check_input ();                         /* a datagram may already be queued */
@@ -373,7 +389,7 @@ t_stat imp_svc_out (UNIT *uptr)
 {
 imp_ostat = (imp_ostat & ~IMP_GO) | IMP_DONE;
 if (imp_ostat & IMP_IENAB) {
-    sim_debug (DBG_INT, &imp_dev, "output interrupt (vec %04o)\n", int_vec[IPL_IMPTX][INT_V_IMPTX]);
+    sim_debug (DBG_INT, &imp_dev, "output interrupt (vec %04o)\n", imp_iack_tx ());
     SET_INT (IMPTX);
     }
 return SCPE_OK;
@@ -381,64 +397,120 @@ return SCPE_OK;
 
 /* Poll for an inbound datagram; deliver it if a read is pending */
 
+static void imp_clear_input (void)
+{
+imp_input_pending = FALSE;
+imp_input_frame_words = imp_input_frame_next = 0;
+imp_input_frame_final = FALSE;
+imp_input_message_active = FALSE;
+imp_input_addr = 0;
+sim_cancel (&imp_unit[UNIT_V_POLL]);
+CLR_INT (IMPRX);
+}
+
+static void imp_complete_input (t_bool endmsg)
+{
+imp_istat &= ~(IMP_GO | IMP_WRTENBL | IMP_ENDMSG);
+if (endmsg)
+    imp_istat |= IMP_ENDMSG;
+imp_input_pending = FALSE;
+
+if (imp_istat & IMP_IENAB) {
+    sim_debug (DBG_INT, &imp_dev, "input interrupt (vec %04o, IWC=%06o%s)\n",
+               imp_iack_rx (), imp_iwc & 0177777,
+               endmsg ? ", ENDMSG" : "");
+    SET_INT (IMPRX);
+    }
+}
+
 static void imp_check_input (void)
 {
-uint16 frame[1 + (IMP_MAXDATA / 2)];
 int32 count;
-uint32 addr;
 int32 maxwords;
+int32 available;
+int32 nwords;
 int32 nbytes;
 int32 i;
+uint16 flags;
+t_bool exhausted;
+t_bool final;
 
 if (!imp_input_pending || imp_link < 0)
     return;
 
-count = udp_receive (&imp_dev, imp_link, frame, (uint16) (1 + (IMP_MAXDATA / 2)));
-if (count <= 0)
-    return;
+while (imp_input_pending) {
+    if (imp_input_frame_next >= imp_input_frame_words) {
+        count = udp_receive (&imp_dev, imp_link, imp_input_frame,
+                             (uint16) (1 + (IMP_MAXDATA / 2)));
+        if (count <= 0)
+            return;
 
-sim_debug (DBG_PKT, &imp_dev, "input: received %d word(s), flags=%o%s\n", count - 1, frame[0],
-           (frame[0] & PFLG_READY) ? " READY" : "");
+        flags = imp_input_frame[0];
+        sim_debug (DBG_PKT, &imp_dev, "input: received %d word(s), flags=%o%s%s\n",
+                   count - 1, flags, (flags & PFLG_READY) ? " READY" : "",
+                   (flags & PFLG_FINAL) ? " FINAL" : "");
 
-if (frame[0] & PFLG_READY)
-    imp_istat |= IMP_MASRDY;
-else
-    imp_istat &= ~IMP_MASRDY;
+        if (flags & PFLG_READY)
+            imp_istat |= IMP_MASRDY;
+        else
+            imp_istat &= ~IMP_MASRDY;
 
-if (count == 1)                                         /* flag-only keepalive, no data */
-    return;
+        imp_input_frame_words = count - 1;
+        imp_input_frame_next = 0;
+        imp_input_frame_final = (flags & PFLG_FINAL) != 0;
 
-maxwords = (0200000 - (imp_iwc & 0177777)) & 0177777;
-nbytes = (count - 1) * 2;
-if (nbytes > maxwords * 2) {
-    sim_debug (DBG_REG, &imp_dev, "input: short completion, %d word(s) requested, %d delivered\n",
-               maxwords, maxwords);
-    nbytes = maxwords * 2;
-    }
+        if (imp_input_frame_words == 0) {
+            final = imp_input_frame_final;
+            imp_input_frame_final = FALSE;
+            if (final && imp_input_message_active) {
+                imp_input_message_active = FALSE;
+                imp_complete_input (TRUE);
+                }
+            continue;                                   /* idle flag-only READY packets are keepalives */
+            }
+        imp_input_message_active = TRUE;
+        }
 
-for (i = 0; i < (nbytes + 1) / 2; i++)
-    /* Input DMA must present the same byte stream the guest driver built
-       and parses.  The driver's eight-byte leader read is word-aligned; its
-       following buffer begins with the ninth, discardable leader byte, so
-       each transfer may be converted independently. */
-    imp_iobuf[i] = imp_pdp11_wire_word (frame[i + 1]);
+    maxwords = (0200000 - (imp_iwc & 0177777)) & 0177777;
+    if (maxwords == 0)
+        maxwords = 0200000;                             /* IWC zero denotes a full 64K-word DMA span */
+    available = imp_input_frame_words - imp_input_frame_next;
+    nwords = available < maxwords ? available : maxwords;
+    nbytes = nwords * 2;
 
-addr = ((uint32) (imp_istat & IMP_XMEM) << 12) | (uint32) imp_spi;
-if (nbytes > 0)
-    {
-    Map_WriteW (addr, nbytes, imp_iobuf);
+    for (i = 0; i < nwords; i++)
+        /* Input DMA must present the same byte stream the guest driver built
+           and parses.  A frame may span several guest buffers, so conversion
+           advances from the retained wire-word offset. */
+        imp_iobuf[i] = imp_pdp11_wire_word (
+            imp_input_frame[1 + imp_input_frame_next + i]);
+
+    Map_WriteW (imp_input_addr, nbytes, imp_iobuf);
     sim_debug (DBG_PKT, &imp_dev,
-        "input DMA: wire first=%06o guest=%06o bytes=%d\n",
-        frame[1], imp_iobuf[0], nbytes);
-    }
+        "input DMA: wire first=%06o guest=%06o addr=%o bytes=%d\n",
+        imp_input_frame[1 + imp_input_frame_next], imp_iobuf[0],
+        imp_input_addr, nbytes);
 
-imp_iwc = (0200000 - (nbytes >> 1)) & 0177777;          /* words actually delivered */
-imp_istat = (imp_istat & ~(IMP_GO | IMP_WRTENBL)) | IMP_ENDMSG;
-imp_input_pending = FALSE;
+    imp_input_frame_next += nwords;
+    imp_input_addr = (imp_input_addr + nbytes) & 0777777;
+    imp_iwc = (imp_iwc + nwords) & 0177777;              /* hardware leaves the residual count */
 
-if (imp_istat & IMP_IENAB) {
-    sim_debug (DBG_INT, &imp_dev, "input interrupt (vec %04o)\n", int_vec[IPL_IMPRX][INT_V_IMPRX]);
-    SET_INT (IMPRX);
+    exhausted = imp_input_frame_next >= imp_input_frame_words;
+    final = exhausted && imp_input_frame_final;
+    if (exhausted) {
+        imp_input_frame_words = imp_input_frame_next = 0;
+        imp_input_frame_final = FALSE;
+        }
+
+    if (final) {
+        imp_input_message_active = FALSE;
+        imp_complete_input (TRUE);
+        return;
+        }
+    if (imp_iwc == 0) {
+        imp_complete_input (FALSE);                     /* buffer full; retain any surplus frame words */
+        return;
+        }
     }
 }
 
@@ -450,17 +522,23 @@ if (imp_input_pending)
 return SCPE_OK;
 }
 
+static int32 imp_iack_rx (void)
+{
+return 0274;
+}
+
+static int32 imp_iack_tx (void)
+{
+return 0124;
+}
+
 t_stat imp_reset (DEVICE *dptr)
 {
 imp_owc = imp_spo = imp_ostat = imp_omaint = 0;
 imp_iwc = imp_spi = imp_istat = imp_imaint = 0;
-imp_input_pending = FALSE;
+imp_clear_input ();
 sim_cancel (&imp_unit[UNIT_V_OUT]);
-sim_cancel (&imp_unit[UNIT_V_POLL]);
 CLR_INT (IMPTX);
-CLR_INT (IMPRX);
-int_vec[IPL_IMPRX][INT_V_IMPRX] = 0274;                 /* fixed, non-arithmetic vectors */
-int_vec[IPL_IMPTX][INT_V_IMPTX] = 0124;
 return SCPE_OK;
 }
 
@@ -471,6 +549,8 @@ t_stat r;
 r = udp_create (&imp_dev, cptr, &imp_link);
 if (r != SCPE_OK)
     return r;
+imp_clear_input ();
+imp_istat &= ~(IMP_GO | IMP_WRTENBL | IMP_MASRDY | IMP_ENDMSG);
 uptr->flags |= UNIT_ATT;
 uptr->filename = (char *) malloc (strlen (cptr) + 1);
 if (uptr->filename != NULL)
@@ -483,6 +563,7 @@ t_stat imp_detach (UNIT *uptr)
 if (imp_link >= 0)
     udp_release (&imp_dev, imp_link);
 imp_link = -1;
-imp_input_pending = FALSE;
+imp_clear_input ();
+imp_istat &= ~(IMP_GO | IMP_WRTENBL | IMP_MASRDY | IMP_ENDMSG);
 return detach_unit (uptr);
 }
