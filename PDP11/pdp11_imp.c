@@ -348,7 +348,12 @@ if (imp_link >= 0) {
     int32 i;
     frame[0] = flag;
     for (i = 0; i < (nbytes + 1) / 2; i++)
-        frame[i + 1] = imp_iobuf[i];
+        /* The IMP11-A shifts the high bit of each DMA word first.  Network
+           UNIX builds leaders as consecutive PDP-11 bytes, so convert the
+           PDP-11's little-endian memory word to the IMP wire word here.
+           Input needs no corresponding conversion: its leader buffer has a
+           leading dummy byte specifically to receive that wire ordering. */
+        frame[i + 1] = (imp_iobuf[i] << 8) | (imp_iobuf[i] >> 8);
     udp_send (&imp_dev, imp_link, frame, (uint16) (1 + (nbytes + 1) / 2));
     }
 
