@@ -143,6 +143,15 @@ t_stat imp_detach (UNIT *uptr);
 static void imp_start_output (void);
 static void imp_check_input (void);
 
+/* The serial IMP side presents the high byte of each 16-bit word first,
+   whereas PDP-11 memory stores the low byte first.  The conversion is its
+   own inverse, so use one helper at both DMA boundaries rather than letting
+   input and output drift into independent byte-order rules. */
+static uint16 imp_pdp11_wire_word (uint16 word)
+{
+return (uint16) ((word << 8) | (word >> 8));
+}
+
 #define UNIT_V_OUT      0                               /* unit 0: output DMA/completion */
 #define UNIT_V_POLL     1                               /* unit 1: input poller */
 
@@ -350,10 +359,8 @@ if (imp_link >= 0) {
     for (i = 0; i < (nbytes + 1) / 2; i++)
         /* The IMP11-A shifts the high bit of each DMA word first.  Network
            UNIX builds leaders as consecutive PDP-11 bytes, so convert the
-           PDP-11's little-endian memory word to the IMP wire word here.
-           Input needs no corresponding conversion: its leader buffer has a
-           leading dummy byte specifically to receive that wire ordering. */
-        frame[i + 1] = (imp_iobuf[i] << 8) | (imp_iobuf[i] >> 8);
+           PDP-11's little-endian memory word to the IMP wire word here. */
+        frame[i + 1] = imp_pdp11_wire_word (imp_iobuf[i]);
     udp_send (&imp_dev, imp_link, frame, (uint16) (1 + (nbytes + 1) / 2));
     }
 
@@ -410,7 +417,11 @@ if (nbytes > maxwords * 2) {
     }
 
 for (i = 0; i < (nbytes + 1) / 2; i++)
-    imp_iobuf[i] = frame[i + 1];
+    /* Input DMA must present the same byte stream the guest driver built
+       and parses.  The driver's eight-byte leader read is word-aligned; its
+       following buffer begins with the ninth, discardable leader byte, so
+       each transfer may be converted independently. */
+    imp_iobuf[i] = imp_pdp11_wire_word (frame[i + 1]);
 
 addr = ((uint32) (imp_istat & IMP_XMEM) << 12) | (uint32) imp_spi;
 if (nbytes > 0)
