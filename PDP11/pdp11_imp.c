@@ -113,17 +113,20 @@ extern t_stat udp_send (DEVICE *dptr, int32 link, uint16 *pdata, uint16 count);
 extern int32 udp_receive (DEVICE *dptr, int32 link, uint16 *pdata, uint16 maxbuf);
 
 /* Debug flags: REG traces guest register reads/writes, INT traces interrupt
-   requests, PKT traces wire-level UDP send/receive. Same DBG_ idiom as the
+   requests, PKT traces wire-level UDP send/receive, and INPUT emits the
+   versioned observation-only post-store DMA grammar. Same DBG_ idiom as the
    sibling pdp11_dup.c. */
 
 #define DBG_REG 0x0001
 #define DBG_INT 0x0002
 #define DBG_PKT 0x0004
+#define DBG_INPUT 0x0008
 
 static DEBTAB imp_debug[] = {
     { "REG", DBG_REG, "register reads/writes" },
     { "INT", DBG_INT, "interrupt requests" },
     { "PKT", DBG_PKT, "UDP packet send/receive" },
+    { "INPUT", DBG_INPUT, "versioned input DMA evidence" },
     { NULL, 0 }
     };
 
@@ -139,6 +142,8 @@ static int32 imp_input_frame_next = 0;                  /* next retained data wo
 static t_bool imp_input_frame_final = FALSE;
 static t_bool imp_input_message_active = FALSE;         /* distinguishes an empty EOM from a READY keepalive */
 static uint32 imp_input_addr = 0;                       /* current 18-bit DMA address */
+static uint32 imp_input_trace_message = 0;              /* observation-only complete-message identity */
+static uint32 imp_input_trace_word = 0;                 /* observation-only word identity within a message */
 
 t_stat imp_rd (int32 *data, int32 PA, int32 access);
 t_stat imp_wr (int32 data, int32 PA, int32 access);
@@ -463,10 +468,21 @@ while (imp_input_pending) {
             final = imp_input_frame_final;
             imp_input_frame_final = FALSE;
             if (final && imp_input_message_active) {
+                sim_debug (DBG_INPUT, &imp_dev,
+                    "IMP INPUT-COMPLETE version=1 message=%u words=%u\n",
+                    (unsigned int) imp_input_trace_message,
+                    (unsigned int) imp_input_trace_word);
                 imp_input_message_active = FALSE;
                 imp_complete_input (TRUE);
                 }
             continue;                                   /* idle flag-only READY packets are keepalives */
+            }
+        if (!imp_input_message_active) {
+            imp_input_trace_message++;
+            imp_input_trace_word = 0;
+            sim_debug (DBG_INPUT, &imp_dev,
+                "IMP INPUT-MESSAGE version=1 message=%u\n",
+                (unsigned int) imp_input_trace_message);
             }
         imp_input_message_active = TRUE;
         }
@@ -486,6 +502,14 @@ while (imp_input_pending) {
             imp_input_frame[1 + imp_input_frame_next + i]);
 
     Map_WriteW (imp_input_addr, nbytes, imp_iobuf);
+    for (i = 0; i < nwords; i++)
+        sim_debug (DBG_INPUT, &imp_dev,
+            "IMP INPUT-DMA version=1 message=%u word=%u address=%06o wire=%06o guest=%06o\n",
+            (unsigned int) imp_input_trace_message,
+            (unsigned int) imp_input_trace_word++,
+            (unsigned int) ((imp_input_addr + (i * 2)) & 0777777),
+            (unsigned int) imp_input_frame[1 + imp_input_frame_next + i],
+            (unsigned int) imp_iobuf[i]);
     sim_debug (DBG_PKT, &imp_dev,
         "input DMA: wire first=%06o guest=%06o addr=%o bytes=%d\n",
         imp_input_frame[1 + imp_input_frame_next], imp_iobuf[0],
@@ -503,6 +527,10 @@ while (imp_input_pending) {
         }
 
     if (final) {
+        sim_debug (DBG_INPUT, &imp_dev,
+            "IMP INPUT-COMPLETE version=1 message=%u words=%u\n",
+            (unsigned int) imp_input_trace_message,
+            (unsigned int) imp_input_trace_word);
         imp_input_message_active = FALSE;
         imp_complete_input (TRUE);
         return;
